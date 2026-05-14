@@ -22,6 +22,16 @@ TARGET_ROAS = 1.5
 # noisy 7-day data can't dominate.
 RECENCY_WEIGHT = 0.3
 
+# Controlled bid increase parameters.
+# Allow increases only when all three conditions are met:
+#   1. effective_ROAS >= BID_INCREASE_ROAS_THRESHOLD (keyword is clearly profitable)
+#   2. data_confidence >= BID_INCREASE_CONFIDENCE_THRESHOLD (we trust the signal)
+#   3. keyword spend share of campaign budget <= BID_INCREASE_MAX_SPEND_SHARE (not already dominant)
+BID_INCREASE_ROAS_THRESHOLD = 2.0
+BID_INCREASE_CONFIDENCE_THRESHOLD = 0.5
+BID_INCREASE_MAX_SPEND_SHARE = 0.15
+BID_INCREASE_MAX_PERCENT = 0.15  # cap increase at +15% of current bid
+
 # Input / Output paths
 INPUT_CSV = "campaign_data.csv"
 OUTPUT_DIR = "output"

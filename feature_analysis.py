@@ -112,9 +112,10 @@ def analyze_budget_utilization(df):
 
 
 def analyze_bid_performance_relationship(df):
-    """Tests whether higher bids lead to more volume or better outcomes. If not, the algorithm should
-    never raise bids to "buy more traffic" -- it should only lower them to reduce waste. This is
-    the single most important finding for algorithm design direction."""
+    """Tests whether higher bids lead to more volume or better outcomes. If the correlation is
+    near-zero, the primary optimization lever is lowering bids to reduce waste, with controlled
+    increases reserved only for proven winners where the upside justifies the causal uncertainty.
+    This is the single most important finding for algorithm design direction."""
     raw = pd.read_csv(RAW_CSV, parse_dates=["date"])
 
     print("\n--- Correlation: daily bid vs daily outcomes ---")

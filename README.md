@@ -21,6 +21,7 @@ feature_analysis.py    - Analysis of extracted features (Phase 3)
 confidence_analysis.py - Evidence analysis for data_confidence weights (Phase 2)
 bid_volume_analysis.py - Verify bid-volume relationship by match type (Phase 3)
 bid_optimizer.py       - Core bid optimization algorithm and budget enforcement (Phases 4-5)
+validate_output.py     - Output invariant checks (bid bounds, budget, nulls, row count)
 config.py              - Constants and configuration (bid limits, thresholds)
 main.py                - Entry point that runs the full pipeline
 requirements.txt       - Python dependencies
@@ -124,35 +125,42 @@ Low-bid keywords are 4x more profitable than high-bid keywords while generating 
 
 **ROAS differences by match type are modest.** Exact match averages 1.40, phrase 1.10, broad 1.23. We considered two approaches: (A) let ROAS capture the match type effect implicitly, or (B) set different ROAS targets per match type to avoid penalizing broad keywords unfairly. We chose **Option A** -- a single ROAS-based optimization regardless of match type -- because the differences are small and the assignment objective is to optimize ROAS directly. Match type is included in the output for context.
 
-**Spend is not dominated by a few keywords.** The top keyword in each campaign consumes 7-22% of campaign spend, and the top 3 account for 21-46%. No single keyword dominates any campaign, which means the budget enforcement step can adjust bids proportionally across keywords rather than needing special handling for dominant spenders.
+**Spend is not dominated by a few keywords.** The top keyword in each campaign consumes 7-22% of campaign spend, and the top 3 account for 21-46%. No single keyword dominates any campaign, which means the budget enforcement step does not need special handling for dominant spenders -- it can systematically cut from the weakest performers upward.
 
 **Conversion values vary 11x** -- from $6.08 to $67.97 per conversion (median $30.00). Keywords selling expensive products can afford higher bids because each sale returns more revenue. The algorithm uses this through `max_profitable_bid` (revenue per click), which naturally scales with conversion value.
 
 ### Phase 4: Bid Optimization Algorithm
 
-The algorithm uses ROAS-based bid scaling, justified by the Phase 3 finding that higher bids don't increase volume. Since bid changes only affect cost (not traffic), ROAS scales inversely with bid, and the optimal bid can be computed directly.
+The algorithm uses ROAS-based bid scaling, justified by the Phase 3 finding that higher bids don't correlate with more volume in our observational data. Since bid changes primarily affect cost (not traffic) in this dataset, ROAS scales inversely with bid, and the optimal bid can be computed directly.
+
+**Important epistemological note:** This system optimizes from observational data rather than causal auction experiments. The finding that "higher bids don't increase volume" is a correlation observed in 30 days of historical data -- it is not a causal guarantee about future auction behavior. Ad auction systems involve delayed effects, competitor dynamics, seasonality, ad-rank interactions, and nonlinear bid-response curves that observational data cannot fully capture. A bid that appeared ineffective historically might unlock new placement tiers tomorrow if competition shifts. The algorithm accounts for this uncertainty by allowing controlled increases for proven winners (Step 3) and by recommending validation through controlled A/B experiments before full deployment.
 
 **Step 1: Effective ROAS.** Blend overall ROAS (30-day, stable) with recent ROAS (7-day, current bid context): `effective_ROAS = 0.7 * ROAS + 0.3 * recent_ROAS`. The 30% recent weight acknowledges that bids were changing (193/200 keywords), so the ROAS under the current bid is more relevant than the ROAS under past bids. The 70% overall weight provides stability since 7 days is noisier than 30.
 
 **Step 2: Ideal bid.** `ideal_bid = current_bid * (effective_ROAS / target_ROAS)`. Target ROAS is 1.5, meaning each dollar spent should return $1.50. This targets moderate profitability -- 1.0 (break-even) would not optimize, 2.0 would push most keywords to minimum bids. Example: a keyword with ROAS 0.5 gets its bid cut to 33% of current; a keyword with ROAS 1.5 keeps its bid.
 
-**Step 3: Cap at current bid.** The ideal bid is capped at the current bid -- the algorithm never raises bids. This is the most strongly justified decision: three independent analyses proved higher bids don't increase volume, across all match types, at daily, keyword-level, and within-keyword levels. Raising a bid would only increase CPC.
+**Step 3: Controlled bid increases for strong performers.** Rather than capping all bids at their current level (which would be overly conservative and volume-killing over time), the algorithm allows modest increases for keywords that meet strict criteria: effective ROAS >= 2.0 (clearly profitable with room to absorb higher CPC), data confidence >= 0.5 (signal is trustworthy), and keyword spend share <= 15% of campaign (not already consuming disproportionate budget). For qualifying keywords, increases are capped at +15% of the current bid. This addresses the fundamental limitation of a "never increase" policy: in ad auctions, higher bids can unlock more impressions, better placement, and more conversions. A system that only decreases bids risks becoming overly conservative and incapable of scaling winners. The +15% cap ensures exposure to upside while limiting downside risk from the inherent uncertainty of observational data.
 
 **Step 4: Zero-revenue keywords.** 3 keywords generated clicks but zero revenue over the entire 30-day period. Their ROAS = 0 is a reliable signal (not a data quality issue), so they bypass confidence dampening and are set directly to the minimum bid ($0.20). This keeps them alive at minimum cost.
 
-**Step 5: Confidence dampening.** `recommended_bid = current_bid + (ideal_bid - current_bid) * data_confidence`. Instead of jumping to the ideal bid, we move partway, proportional to how much we trust the data. A keyword with confidence 0.9 moves 90% of the way; one with 0.3 moves only 30%. This satisfies the requirement to handle low-data keywords carefully.
+**Step 5: Confidence dampening.** `recommended_bid = current_bid + (ideal_bid - current_bid) * data_confidence`. Instead of jumping to the ideal bid, we move partway, proportional to how much we trust the data. A keyword with confidence 0.9 moves 90% of the way; one with 0.3 moves only 30%. This applies to both decreases and increases -- even eligible strong performers have their increase dampened by confidence.
 
-**Step 6: Clip to constraints.** Bids are clipped to [$0.20, $15.00]. Since the algorithm only lowers bids and current bids max out at $6.82, only the $0.20 floor is relevant.
+**Step 6: Clip to constraints.** Bids are clipped to [$0.20, $15.00].
 
-### Phase 5: Budget Constraint Enforcement
+### Phase 5: Budget Constraint Enforcement (ROAS-Prioritized)
 
-After ROAS-based optimization, each campaign's estimated daily spend is checked against its budget. The estimation assumes spend scales proportionally with bid (justified by the finding that volume doesn't change with bid -- spend change comes purely from CPC).
+After ROAS-based optimization, each campaign's estimated daily spend is checked against its budget. The estimation assumes spend scales proportionally with bid (justified by the finding that volume doesn't change with bid in our observational data -- spend change comes primarily from CPC).
 
-If a campaign's estimated spend exceeds its budget, all bids in that campaign are scaled down by the same factor: `scale_factor = budget / estimated_spend`. This proportional approach was chosen because Phase 3 showed no single keyword dominates any campaign's spend (top keyword is 7-22%), so proportional scaling is fair and preserves the ROAS-based ordering.
+If a campaign's estimated spend exceeds its budget, keywords are ranked by effective ROAS and **cut from the weakest first**. The algorithm iterates from the lowest-ROAS keyword upward, reducing bids toward MIN_BID until the budget deficit is covered. Strong performers are protected as long as the budget allows it.
 
-**Result:** All 10 campaigns were over budget even after ROAS optimization (since they were 1.66-4.79x overspending). Budget enforcement brought all campaigns to ~1.0x utilization. Average bid dropped from $2.96 to $1.27. All 200 keywords had their bids lowered.
+This ROAS-prioritized approach has significant advantages over naive proportional scaling:
+- Profitable keywords retain their bids and continue generating revenue
+- Unprofitable keywords absorb the bulk of budget cuts (they were destroying value anyway)
+- The campaign's overall ROAS improves because budget is reallocated toward better performers
 
-**Known limitation:** Proportional budget scaling treats profitable and unprofitable keywords equally within a campaign. In heavily over-budget campaigns (e.g., Pet Supplies at 4.79x), this means profitable keywords (ROAS > 1.5) also get significant cuts. 17 profitable keywords had their bids cut by more than 50% due to budget enforcement. An alternative approach (cutting from low-ROAS keywords first) would protect profitable keywords but creates harsher cliffs and adds complexity. We chose proportional scaling for simplicity and transparency.
+**Result:** All 10 campaigns were over budget even after ROAS optimization (since they were 1.66-4.79x overspending). Budget enforcement brought all campaigns to ~1.0x utilization. Average bid dropped from $2.96 to $1.19. In heavily over-budget campaigns (e.g., Pet Supplies), top performers (ROAS > 2.0) are fully protected while weak performers are cut to MIN_BID.
+
+**Trade-off:** ROAS-prioritized scaling creates sharper distinctions within a campaign -- some keywords at minimum, others untouched -- rather than spreading pain evenly. This is intentional: budget is a scarce resource and should be allocated to the keywords that generate the best return. The sharp cutoff is mitigated by the fact that keywords near the boundary already had low ROAS and were generating marginal value.
 
 ## Key Assumptions
 
@@ -160,16 +168,18 @@ If a campaign's estimated spend exceeds its budget, all bids in that campaign ar
 2. **Last 7 days as bid baseline and recency window.** Since bids were actively changing (193/200 keywords), we use the average of the last 7 days for both the current bid baseline and recent performance metrics. One unified window avoids unjustified complexity.
 3. **ROAS as the primary metric.** As specified in the assignment, the goal is to maximize return on ad spend. We do not optimize for volume (impressions/clicks) independently.
 4. **Historical performance predicts near-future performance.** The 30-day window is assumed to be representative. Seasonal shifts, competitor changes, or market disruptions could invalidate this.
-5. **Bid and spend are roughly proportional.** Reducing a bid reduces CPC and spend proportionally while volume stays the same. This is directly supported by our finding that bid changes don't affect impressions or clicks.
-6. **Never raise bids.** Proven by three independent correlation analyses across all match types that higher bids don't increase volume. Raising a bid only increases cost.
-7. **Target ROAS of 1.5.** Targets moderate profitability. Break-even (1.0) would not constitute optimization; 2.0 would push 169/200 keywords toward minimum bids.
+5. **Bid and spend are roughly proportional.** Reducing a bid reduces CPC and spend proportionally while volume stays the same. This is supported by the observed correlation (near-zero) between bid changes and volume in our data.
+6. **Observational data, not causal experiments.** The bid-performance relationships in this dataset are correlational. We cannot make causal claims about what would happen if bids were changed, only infer likely outcomes from historical patterns. The algorithm hedges against this uncertainty through confidence dampening, controlled increase caps, and the recommendation to validate via A/B testing.
+7. **Controlled increases for proven winners.** While the data shows higher bids generally don't correlate with more volume, ad auctions can exhibit nonlinear threshold effects (e.g., a bid crossing an ad-rank boundary). We allow modest (+15% capped) increases only for keywords with strong ROAS and high confidence, accepting the risk/reward trade-off.
+8. **Target ROAS of 1.5.** Targets moderate profitability. Break-even (1.0) would not constitute optimization; 2.0 would push 169/200 keywords toward minimum bids.
 
 ## Trade-offs
 
 - **Simplicity vs. sophistication:** We use a rule-based approach rather than ML. This is more interpretable, more robust to small datasets, and appropriate for 200 keywords with 30 days of history.
-- **Conservative vs. aggressive:** The confidence-based dampening means we leave potential gains on the table for low-data keywords, but we avoid costly mistakes from acting on noise.
+- **Conservative vs. aggressive:** The confidence-based dampening means we leave potential gains on the table for low-data keywords, but we avoid costly mistakes from acting on noise. The controlled bid increases for strong performers (+15% max) balance the risk of overly conservative behavior against the risk of overspending on unproven assumptions.
+- **Observational vs. causal reasoning:** This system cannot distinguish between "higher bids are wasteful" and "higher bids haven't been tested at the right thresholds." We mitigate this by allowing controlled increases rather than a blanket never-increase policy, while recommending A/B validation in production.
 - **Uniform ROAS target vs. per-match-type targets:** We optimize all keywords against the same ROAS standard regardless of match type. This is correct for pure ROAS optimization, but in production broad match keywords serve a discovery purpose (finding new customers) that ROAS alone doesn't capture. A production system might use per-match-type targets to preserve this strategic value.
-- **Proportional budget scaling vs. ROAS-prioritized:** Proportional scaling is simple and transparent but cuts profitable keywords equally with unprofitable ones in over-budget campaigns. A ROAS-prioritized approach would protect profitable keywords at the expense of unprofitable ones, but introduces complexity and harsh cliffs (some keywords at minimum, others untouched).
+- **ROAS-prioritized budget scaling vs. proportional:** We cut weakest keywords first to protect strong performers. This creates sharper within-campaign distinctions (some at minimum, some untouched) rather than proportional pain-sharing. We accept this because budget is scarce and should flow to the best performers. The alternative (proportional) is simpler but punishes winners equally with losers.
 - **Recency blend (70/30):** A heuristic, not evidence-backed. We include recent ROAS because bids were changing and recent performance under the current bid is more relevant. However, we have no proof that 30% is the optimal weight. Setting it to 0% (ignore recency) would be simpler; setting it higher would be riskier given 7-day noise.
 
 ## Dependencies
@@ -181,6 +191,19 @@ If a campaign's estimated spend exceeds its budget, all bids in that campaign ar
 ---
 
 ## Part B: Reasoning About Uncertainty
+
+### Foundational limitation: observational vs. causal inference
+
+This system optimizes from observational data rather than causal auction experiments. Every recommendation is derived from historical correlations (e.g., "keywords with lower bids had higher ROAS") rather than randomized interventions (e.g., "we raised the bid on keyword X and measured the causal effect on conversions").
+
+This distinction matters because ad auction systems have properties that observational data cannot fully capture:
+- **Delayed effects:** A bid increase today may take days to affect ad rank, impression share, and ultimately conversions.
+- **Competition:** Other advertisers' bids change constantly. A bid that was ineffective last week may cross a competitive threshold next week.
+- **Nonlinear bid-response curves:** Auction systems can have step-function behavior (e.g., doubling a bid has zero effect until it crosses an ad-rank boundary, then suddenly unlocks a new placement tier).
+- **Seasonality and trends:** Consumer demand, competitor budgets, and platform dynamics shift over time in ways that 30 days of history cannot predict.
+- **Confounders:** Keywords with high bids in our data may have high bids *because* they were underperforming (prior manager raised bids to compensate), creating a spurious negative correlation between bids and ROAS.
+
+The algorithm accounts for this uncertainty through: (a) confidence dampening that limits adjustment magnitude, (b) controlled bid increases that allow testing upside for strong performers, and (c) the explicit recommendation to validate recommendations via A/B testing before full deployment. In production, the gold standard would be periodic randomized bid experiments to measure causal lift, updating the model's assumptions as the auction landscape evolves.
 
 ### 1. How does your algorithm handle keywords with very little data?
 
@@ -198,11 +221,11 @@ The confidence score controls how much the algorithm adjusts a keyword's bid. If
 
 **The market changes but the algorithm doesn't know.** Our algorithm assumes historical ROAS predicts future ROAS. If a competitor enters the market, a product goes out of stock, or seasonal demand shifts, the 30-day history becomes misleading. The algorithm would keep bidding based on stale data. *Mitigation:* Monitor ROAS daily and trigger alerts if actual ROAS deviates significantly from expected. Implement a "staleness" check that forces re-evaluation if performance shifts beyond a threshold.
 
-**Feedback loops.** The algorithm lowers bids to improve ROAS. Lower bids lead to lower spend and potentially fewer data points. With less data, confidence drops, so the next run makes even smaller adjustments. Over time, the algorithm could get stuck -- unwilling to change bids because it has too little data, but having too little data because it won't change bids. *Mitigation:* Set a minimum exploration budget per keyword to ensure ongoing data collection. Periodically test small bid increases on a sample of keywords to check if the bid-volume relationship has changed.
+**Feedback loops.** The algorithm primarily lowers bids to improve ROAS. Lower bids lead to lower spend and potentially fewer data points. With less data, confidence drops, so the next run makes even smaller adjustments. Over time, the algorithm could get stuck -- unwilling to change bids because it has too little data, but having too little data because it won't change bids. *Mitigation:* The controlled bid increase mechanism partially addresses this by scaling up strong performers, but keywords that have already been pushed to minimum have no path back. In production, set a minimum exploration budget per keyword to ensure ongoing data collection, and periodically test small bid increases on suppressed keywords to check if the bid-volume relationship has changed.
 
-**Budget scaling crushes profitable keywords.** Our algorithm scales all bids proportionally when a campaign is over budget. In heavily over-budget campaigns (like Pet Supplies at 4.79x), even profitable keywords with ROAS above 3.0 got their bids cut by more than 50%. If this runs daily, these profitable keywords would stay suppressed indefinitely. *Mitigation:* Implement ROAS-prioritized budget allocation that protects the top performers, or alert when profitable keywords are being cut due to budget constraints so a human can reallocate campaign budgets.
+**Budget scaling still constrains profitable keywords in extreme cases.** The ROAS-prioritized budget enforcement protects strong performers by cutting weak keywords first. However, in heavily over-budget campaigns (like Pet Supplies at 4.79x), even after cutting all weak keywords to minimum, the remaining strong keywords may still need cuts to meet budget. If this runs daily, some profitable keywords could still be suppressed. *Mitigation:* Alert when profitable keywords are being budget-constrained so a human can reallocate campaign budgets or increase budget for high-performing campaigns.
 
-**Rounding and clipping accumulate.** Each daily run clips bids to the $0.20 minimum. Over many runs, keywords near the floor can only stay or go to minimum -- they can never recover because we never raise bids. A keyword that had a bad month but normally performs well would be permanently stuck at minimum. *Mitigation:* Periodically allow small upward bid tests for keywords stuck at minimum, using a separate exploration budget.
+**Rounding and clipping accumulate.** Each daily run clips bids to the $0.20 minimum. Over many runs, keywords near the floor tend to stay there -- the controlled increase mechanism only applies to keywords already meeting the ROAS threshold, which is difficult at minimum bid. A keyword that had a bad month but normally performs well could get stuck at minimum. *Mitigation:* Implement a "recovery" mechanism that periodically lifts keywords off the floor for re-evaluation, using a separate exploration budget. Track how long each keyword has been at minimum and flag those with historically strong performance for testing.
 
 **The bid-CPC relationship changes.** We assume CPC is roughly 68% of the bid based on historical data. In a real auction, this ratio changes with competition. If more advertisers enter, CPC could rise to 90% of bid, making our spend estimates wrong and budgets overshoot. *Mitigation:* Recalculate the bid-to-CPC ratio regularly and use the most recent ratio for spend estimation.
 
@@ -251,7 +274,7 @@ Why median CPC of profitable keywords, not average? Median is robust to outliers
 
 Why not start at MIN_BID? Starting too low risks getting zero impressions and learning nothing. The marketplace is an auction -- bids that are too low may never win, and we need data. Starting near the median CPC of known-good keywords gives us a reasonable chance of winning auctions and collecting data without overpaying.
 
-Why not start high? Our finding that higher bids don't increase volume means there's no benefit to starting high. A bid at median CPC should generate similar traffic to a bid at 2x median CPC, but at half the cost.
+Why not start high? Our observational data suggests higher bids don't correlate with more volume, so a bid at median CPC should generate similar traffic to a bid at 2x median CPC but at half the cost. Even acknowledging that this is correlational (not causal), starting conservatively is prudent for new keywords: we have zero evidence of their performance, so limiting initial spend while gathering data minimizes downside. Once a keyword proves itself profitable (Phase 3), the standard optimizer's controlled increase mechanism can scale it up.
 
 **Phase 2: Rapid learning with low confidence (Days 1-14)**
 
